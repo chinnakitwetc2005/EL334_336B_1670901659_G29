@@ -1,0 +1,663 @@
+#include "MK64F12.h"
+#include <string.h>
+
+/* ================= Configuration ================= */
+#define LED_ACTIVE_LOW   1
+#define NOTE_GAP_MS      40u
+#define LCD_I2C_ADDR     0x27u      /* 0x3F if blank (auto-scan also tries others) */
+#define LCD_SCL_PIN      2u         /* PTC2 */
+#define LCD_SDA_PIN      4u         /* PTC4 */
+#define LCD_COLS         16u
+#define FACE_MS          1500u
+#define BTN_DEBOUNCE_MS  50u
+#define DISP_ROUNDS      6u
+#define DISP_FRAME_MS    900u
+#define ANIM_STEP_MS     140u
+#define ANIM_TAIL        4u
+#define EQ_DECAY_MS      110u
+#define FINALE_MS        1800u
+#define FINALE_BLINK_MS  300u
+#define LED_CHASE_MS     90u
+
+/* Shield LEDs: D1=PTD1, D2=PTD3, D3=PTD2, D4=PTD0 */
+static const uint8_t led_pin[4] = { 1, 3, 2, 0 };
+static const uint8_t seq[8]     = { 0, 1, 2, 3, 3, 2, 1, 0 };
+
+/* 7-seg codes (common anode, 0 = ON) and the two numbers: 0020, 2005 */
+static const uint8_t seg_code[10] = { 0xC0,0xF9,0xA4,0xB0,0x99,0x92,0x82,0xF8,0x80,0x90 };
+static const uint8_t disp_msg[2][4] = { {0,0,2,0}, {2,0,0,5} };
+
+/* segment bits (1 = ON) */
+#define SEG_A 0x01u
+#define SEG_B 0x02u
+#define SEG_C 0x04u
+#define SEG_D 0x08u
+#define SEG_E 0x10u
+#define SEG_F 0x20u
+#define SEG_G 0x40u
+#define SEG_DP 0x80u
+
+/* idle spinner path around the outer ring of the 4 digits */
+#define ANIM_LEN 12u
+static const uint8_t ring_digit[ANIM_LEN] = { 0,1,2,3,3,3,3,2,1,0,0,0 };
+static const uint8_t ring_seg[ANIM_LEN]   = { SEG_A,SEG_A,SEG_A,SEG_A,SEG_B,SEG_C,
+                                              SEG_D,SEG_D,SEG_D,SEG_D,SEG_E,SEG_F };
+/* equalizer bars, level 0..4 */
+static const uint8_t eq_mask[5] = { 0, SEG_D, SEG_D|SEG_G, SEG_D|SEG_G|SEG_A, SEG_D|SEG_G|SEG_A|SEG_DP };
+
+/* ================= LCD custom characters ================= */
+enum { CH_SMILE, CH_ANGRY, CH_HAPPY, CH_HEART, CH_NOTE };
+static const uint8_t cg_font[5][8] = {
+    {0x00,0x0A,0x0A,0x00,0x11,0x0E,0x00,0x00},   /* smile */
+    {0x11,0x0A,0x00,0x0A,0x00,0x0E,0x11,0x00},   /* angry */
+    {0x00,0x0A,0x15,0x00,0x1F,0x0E,0x00,0x00},   /* happy */
+    {0x00,0x0A,0x1F,0x1F,0x0E,0x04,0x00,0x00},   /* heart */
+    {0x02,0x03,0x02,0x0E,0x1E,0x0C,0x00,0x00}    /* note  */
+};
+
+/* ================= Notes & songs ================= */
+#define NC4 262u
+#define ND4 294u
+#define NE4 330u
+#define NF4 349u
+#define NFS4 370u
+#define NG4 392u
+#define NA4 440u
+#define NB4 494u
+#define NC5 523u
+#define ND5 587u
+#define E 150u
+#define Q 300u
+#define H 600u
+#define DH 900u
+#define DQ 450u
+#define W 1200u
+
+typedef struct { uint16_t f; uint16_t d; } note_t;   /* f = Hz (0 = rest), d = ms */
+
+static const note_t song1_notes[] = {
+    {NE4,Q},{NE4,Q},{NA4,H},{0,Q},
+    {NA4,Q},{NA4,Q},{NB4,H},{0,Q},
+    {NC5,Q},{NC5,Q},{ND5,Q},{NC5,Q},{NB4,Q},{NA4,Q},{NB4,H},{0,Q},
+    {NB4,Q},{NB4,Q},{NB4,Q},{NA4,Q},{NG4,Q},{NA4,DH},{0,Q},
+    {NFS4,Q},{NFS4,Q},{NG4,Q},{NA4,Q},{NG4,Q},{NFS4,Q},{NE4,H},
+    {0,H}
+};
+static const char * const song1_lyric[5] = { "Attack on Titan","Attack on Titan","Shinzou wo","Sasageyo!","Opening Theme" };
+static const uint8_t song1_start[5] = { 0, 4, 8, 16, 23 };
+
+/* Song 2: REDRED (CORTIS) - D minor, ~122 BPM. NOTE: approximate hook, NOT the exact melody.
+   Replace the notes below with the real ones if you have them. */
+#define RE 246u         /* eighth note at 122 BPM */
+#define RQ 492u         /* quarter note at 122 BPM */
+#define RR_A {ND4,RE},{ND4,RE},{NE4,RE},{NF4,RE},{NE4,RE},{ND4,RE},{NC4,RE},{ND4,RE}
+#define RR_B {NF4,RE},{NF4,RE},{NE4,RE},{ND4,RE},{NE4,RE},{ND4,RE},{NC4,RQ}
+static const note_t song2_notes[] = { RR_A, RR_B, RR_A, RR_B, {0,RQ} };
+static const char * const song2_lyric[2] = { "REDRED", "CORTIS" };
+static const uint8_t song2_start[2] = { 0, 15 };
+
+typedef struct {
+    const note_t *notes; uint8_t len;
+    const char * const *lyric; const uint8_t *phrase_start;
+    uint8_t n_phrases; uint8_t end_idx;      /* from this note on: no lyric */
+} song_t;
+
+#define NOTES_OF(a) (uint8_t)(sizeof(a) / sizeof((a)[0]))
+static const song_t songs[] = {
+    { song1_notes, NOTES_OF(song1_notes), song1_lyric, song1_start, 5,  30 },
+    { song2_notes, NOTES_OF(song2_notes), song2_lyric, song2_start, 2,  30 }
+};
+#define N_SONGS ((uint8_t)(sizeof(songs) / sizeof(songs[0])))
+#define MEL(i)  (cur_song->notes[(i)])
+
+static uint8_t       song_no  = 0;
+static const song_t *cur_song = &songs[0];
+
+/* pitch -> level 0..4 (0 = rest) */
+static uint8_t Pitch_Level(uint16_t f) {
+    return !f ? 0u : f <= 330u ? 1u : f <= 392u ? 2u : f <= 494u ? 3u : 4u;
+}
+
+/* ================= Shared state ================= */
+volatile uint32_t ms_tick = 0;
+volatile uint8_t  press_flag = 0;
+volatile uint8_t  bz_active = 0;          /* melody ON */
+volatile uint8_t  disp_active = 0;
+volatile uint32_t disp_start = 0;
+volatile uint8_t  disp_clear_req = 0;
+static volatile uint32_t s2_time = 0, s3_time = 0;
+
+static uint8_t  step = 0, mel_idx = 0, mel_sounding = 0;
+static uint32_t bus_hz = 0, mel_start = 0, disp_last_ms = 0;
+static uint8_t  disp_digit = 0, scan_cnt = 0;
+
+static uint8_t lcd_l1[LCD_COLS], lcd_l2[LCD_COLS];
+static uint8_t lcd_pos = 0, lcd_pending = 0, lcd_running = 0;
+static uint8_t lcd_last_idx = 0xFF, lcd_last_song = 0xFF;
+static uint8_t face_shown = 0, face_idx = 0;
+static uint32_t face_last = 0;
+static uint8_t blink_running = 0, blink_level = 0xFF;
+
+void Buzzer_Start(void);
+void Buzzer_Stop(void);
+void Display_Start(void);
+void Display_Stop(void);
+
+/* ================= Basic ================= */
+void delay_ms(uint32_t ms) {
+    volatile uint32_t i;
+    while (ms--) for (i = 0; i < 7000; i++);
+}
+
+void SysTick_Handler(void) { ms_tick++; }
+
+/* ================= Interrupts: S1 PTB3, S2 PTB10, S3 PTB11 ================= */
+void Interrupt_Init(void) {
+    static const uint8_t pin[3] = { 3, 10, 11 };
+    uint8_t i;
+    SIM->SCGC5 |= SIM_SCGC5_PORTB_MASK;
+    for (i = 0; i < 3; i++) {                      /* pull-up, falling-edge interrupt */
+        PORTB->PCR[pin[i]] = PORT_PCR_MUX(1) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK | PORT_PCR_IRQC(0xA);
+        PTB->PDDR &= ~(1u << pin[i]);
+    }
+    PORTB->ISFR = (1u << 3) | (1u << 10) | (1u << 11);
+    NVIC_EnableIRQ(PORTB_IRQn);
+}
+
+void PORTB_IRQHandler(void) {
+    if (PORTB->ISFR & (1u << 3)) {                 /* S1: LED step / next song */
+        PORTB->ISFR = (1u << 3);
+        PORTB->PCR[3] &= ~PORT_PCR_IRQC_MASK;      /* off until released */
+        press_flag = 1;
+    }
+    if (PORTB->ISFR & (1u << 10)) {                /* S2: toggle melody */
+        PORTB->ISFR = (1u << 10);
+        if ((ms_tick - s2_time) >= BTN_DEBOUNCE_MS) {
+            s2_time = ms_tick;
+            Display_Stop();
+            if (bz_active) Buzzer_Stop(); else Buzzer_Start();
+        }
+    }
+    if (PORTB->ISFR & (1u << 11)) {                /* S3: number display */
+        PORTB->ISFR = (1u << 11);
+        if ((ms_tick - s3_time) >= BTN_DEBOUNCE_MS) {
+            s3_time = ms_tick;
+            if (bz_active) Buzzer_Stop();
+            Display_Start();
+        }
+    }
+}
+
+/* ================= Buzzer: PTA1, tone from PIT1 ================= */
+void PIT1_IRQHandler(void) {
+    PIT->CHANNEL[1].TFLG = PIT_TFLG_TIF_MASK;
+    PTA->PTOR = (1u << 1);
+}
+
+static void Tone_Stop(void) {
+    PIT->CHANNEL[1].TCTRL = 0;
+    PTA->PDDR &= ~(1u << 1);
+    mel_sounding = 0;
+}
+
+static void Tone_Start(uint16_t f) {
+    PIT->CHANNEL[1].TCTRL = 0;
+    PIT->CHANNEL[1].LDVAL = (bus_hz / (2u * f)) - 1u;
+    PIT->CHANNEL[1].TFLG  = PIT_TFLG_TIF_MASK;
+    PTA->PDDR |= (1u << 1);
+    PIT->CHANNEL[1].TCTRL = PIT_TCTRL_TIE_MASK | PIT_TCTRL_TEN_MASK;
+    mel_sounding = 1;
+}
+
+static void Melody_PlayNote(uint8_t i) {
+    mel_start = ms_tick;
+    if (MEL(i).f) Tone_Start(MEL(i).f); else Tone_Stop();
+}
+
+static void Song_Select(uint8_t n) { song_no = n; cur_song = &songs[n]; mel_idx = 0; }
+
+void Song_Next(void) {
+    Song_Select((uint8_t)((song_no + 1u) % N_SONGS));
+    Melody_PlayNote(0);
+}
+
+void Buzzer_Init(void) {
+    uint32_t div1 = ((SIM->CLKDIV1 >> 28) & 0xF) + 1, div2 = ((SIM->CLKDIV1 >> 24) & 0xF) + 1;
+    SIM->SCGC6 |= SIM_SCGC6_PIT_MASK;
+    PIT->MCR = 0;
+    bus_hz = (SystemCoreClock * div1) / div2;
+    SIM->SCGC5 |= SIM_SCGC5_PORTA_MASK;
+    PORTA->PCR[1] = PORT_PCR_MUX(1);
+    PTA->PCOR = (1u << 1);
+    NVIC_EnableIRQ(PIT1_IRQn);
+    Tone_Stop();
+}
+
+void Buzzer_Start(void) { bz_active = 1; mel_idx = 0; Melody_PlayNote(0); }
+void Buzzer_Stop(void)  { bz_active = 0; Tone_Stop(); }
+
+void Buzzer_Update(void) {                         /* non-blocking player */
+    uint32_t elapsed, d;
+    if (!bz_active) return;
+    elapsed = ms_tick - mel_start;
+    d = MEL(mel_idx).d;
+    if (elapsed >= d) {
+        if (++mel_idx >= cur_song->len)            /* playlist loops */
+            Song_Select((uint8_t)((song_no + 1u) % N_SONGS));
+        Melody_PlayNote(mel_idx);
+    } else if (mel_sounding && elapsed >= (d - NOTE_GAP_MS)) {
+        Tone_Stop();                               /* gap between notes */
+    }
+}
+
+/* ================= LEDs ================= */
+void LED_Init(void) {
+    uint8_t i;
+    SIM->SCGC5 |= SIM_SCGC5_PORTD_MASK;
+    for (i = 0; i < 4; i++) {
+        PORTD->PCR[led_pin[i]] = PORT_PCR_MUX(1);
+        PTD->PDDR |= (1u << led_pin[i]);
+    }
+}
+
+static void LED_Set(uint8_t mask) {                /* bit i = LED D(i+1) on */
+    uint8_t i;
+    for (i = 0; i < 4; i++) {
+        if (((mask >> i) & 1u) == (LED_ACTIVE_LOW ? 0u : 1u)) PTD->PSOR = (1u << led_pin[i]);
+        else                                                   PTD->PCOR = (1u << led_pin[i]);
+    }
+}
+
+/* ================= 7-Segment (2 x 74HC595): LATCH=PTB23, CLK=PTC3, DATA=PTC12 ================= */
+static void Display_Shift(uint8_t v) {
+    int8_t i;
+    for (i = 7; i >= 0; i--) {
+        PTC->PCOR = (1u << 3);
+        if (v & (1u << i)) PTC->PSOR = (1u << 12); else PTC->PCOR = (1u << 12);
+        PTC->PSOR = (1u << 3);
+    }
+}
+
+static void Display_Out(uint8_t seg, uint8_t digit_mask) {
+    PTB->PCOR = (1u << 23);
+    Display_Shift(seg);
+    Display_Shift(digit_mask);
+    PTB->PSOR = (1u << 23);
+}
+
+void Display_Blank(void) { Display_Out(0xFF, 0x00); }
+
+/* show one active-low segment pattern on the current digit, then advance */
+static void Seg_Scan(uint8_t seg) {
+    Display_Out(seg, (uint8_t)(1u << disp_digit));
+    disp_digit = (uint8_t)((disp_digit + 1u) & 3u);
+    if (!disp_digit) scan_cnt++;
+}
+
+/* segments of digit d for two snakes 180 deg apart; tail k lit every (k+1)-th scan */
+static uint8_t Ring_Mask(uint8_t d, uint8_t head, uint8_t scan) {
+    uint8_t k, p, on = 0;
+    for (k = 0; k < ANIM_TAIL; k++) {
+        if (k && (scan % (uint8_t)(k + 1u))) continue;
+        p = (uint8_t)((head + ANIM_LEN - k) % ANIM_LEN);
+        if (ring_digit[p] == d) on |= ring_seg[p];
+        p = (uint8_t)((head + ANIM_LEN / 2u + ANIM_LEN - k) % ANIM_LEN);
+        if (ring_digit[p] == d) on |= ring_seg[p];
+    }
+    return on;
+}
+
+void Display_Init(void) {
+    SIM->SCGC5 |= SIM_SCGC5_PORTB_MASK | SIM_SCGC5_PORTC_MASK;
+    PORTB->PCR[23] = PORT_PCR_MUX(1);
+    PORTC->PCR[3]  = PORT_PCR_MUX(1);
+    PORTC->PCR[12] = PORT_PCR_MUX(1);
+    PTB->PDDR |= (1u << 23);
+    PTC->PDDR |= (1u << 3) | (1u << 12);
+    Display_Blank();
+}
+
+void Display_Start(void) { disp_clear_req = 0; disp_start = ms_tick; disp_active = 1; }
+void Display_Stop(void)  { if (disp_active) { disp_active = 0; disp_clear_req = 1; } }
+
+/* idle: spinner when melody is off, scrolling equalizer when it is on */
+static void Display_Idle(void) {
+    static uint8_t  mode = 0, anim_step = 0, eq_hist[4], eq_idx = 0xFF;
+    static uint32_t anim_last = 0, eq_time = 0;
+    uint8_t i, on;
+
+    if (bz_active) {
+        if (mode != 2) { mode = 2; eq_idx = 0xFF; memset(eq_hist, 0, 4); }
+        if (mel_idx != eq_idx) {                   /* new note -> scroll */
+            eq_idx = mel_idx;
+            for (i = 3; i > 0; i--) eq_hist[i] = eq_hist[i - 1];
+            eq_hist[0] = Pitch_Level(MEL(eq_idx).f);
+        }
+        if ((ms_tick - eq_time) >= EQ_DECAY_MS) {  /* bars fall */
+            eq_time = ms_tick;
+            for (i = 0; i < 4; i++) if (eq_hist[i]) eq_hist[i]--;
+        }
+    } else {
+        if (mode != 1) { mode = 1; anim_step = 0; anim_last = ms_tick; }
+        if ((ms_tick - anim_last) >= ANIM_STEP_MS) {
+            anim_last = ms_tick;
+            anim_step = (uint8_t)((anim_step + 1u) % ANIM_LEN);
+        }
+    }
+
+    if (ms_tick == disp_last_ms) return;           /* 1 digit per ms */
+    disp_last_ms = ms_tick;
+    on = bz_active ? eq_mask[eq_hist[3u - disp_digit]] : Ring_Mask(disp_digit, anim_step, scan_cnt);
+    Seg_Scan((uint8_t)~on);
+}
+
+void Display_Task(void) {
+    uint32_t t, frame, t_fin = 0;
+    uint8_t  fin = 0, seg;
+
+    if (disp_clear_req) { disp_clear_req = 0; Display_Blank(); return; }
+    if (!disp_active)   { Display_Idle(); return; }
+
+    t = ms_tick - disp_start;
+    frame = t / DISP_FRAME_MS;
+    if (frame >= DISP_ROUNDS * 2u) {               /* rounds done -> blinking finale */
+        t_fin = t - DISP_ROUNDS * 2u * DISP_FRAME_MS;
+        if (t_fin >= FINALE_MS) { disp_active = 0; Display_Blank(); return; }
+        fin = 1;
+    }
+
+    if (ms_tick == disp_last_ms) return;
+    disp_last_ms = ms_tick;
+    if (fin && ((t_fin / FINALE_BLINK_MS) & 1u)) seg = 0xFF;
+    else seg = seg_code[disp_msg[fin ? 1u : (frame % 2u)][disp_digit]];
+    Seg_Scan(seg);
+}
+
+/* ================= LCD 16x2 via PCF8574, software I2C on PORTC ================= */
+#define LCD_RS 0x01u
+#define LCD_EN 0x04u
+#define LCD_BL 0x08u
+#define SCL_BIT (1u << LCD_SCL_PIN)
+#define SDA_BIT (1u << LCD_SDA_PIN)
+#define I2C_DLY() do { volatile uint8_t d_; for (d_ = 0; d_ < 20; d_++); } while (0)
+#define SCL_LOW()  do { PTC->PCOR = SCL_BIT; PTC->PDDR |=  SCL_BIT; } while (0)
+#define SCL_HIGH() do { PTC->PDDR &= ~SCL_BIT; } while (0)
+#define SDA_LOW()  do { PTC->PCOR = SDA_BIT; PTC->PDDR |=  SDA_BIT; } while (0)
+#define SDA_HIGH() do { PTC->PDDR &= ~SDA_BIT; } while (0)
+
+static uint8_t lcd_addr = LCD_I2C_ADDR;
+uint8_t lcd_found = 0;       /* 1 = LCD answered */
+uint8_t lcd_err   = 0;       /* 1 = no ACK, 2 = SDA/SCL stuck low */
+
+static void I2C_Start(void) { SDA_HIGH(); SCL_HIGH(); I2C_DLY(); SDA_LOW(); I2C_DLY(); SCL_LOW(); I2C_DLY(); }
+static void I2C_Stop(void)  { SDA_LOW(); I2C_DLY(); SCL_HIGH(); I2C_DLY(); SDA_HIGH(); I2C_DLY(); }
+
+static uint8_t I2C_WriteByte(uint8_t v) {          /* returns 1 on ACK */
+    int8_t i;
+    uint8_t ack;
+    for (i = 7; i >= 0; i--) {
+        if (v & (1u << i)) SDA_HIGH(); else SDA_LOW();
+        I2C_DLY(); SCL_HIGH(); I2C_DLY(); SCL_LOW(); I2C_DLY();
+    }
+    SDA_HIGH(); I2C_DLY(); SCL_HIGH(); I2C_DLY();
+    ack = (uint8_t)((PTC->PDIR & SDA_BIT) == 0u);
+    SCL_LOW(); I2C_DLY();
+    return ack;
+}
+
+static uint8_t LCD_Probe(uint8_t addr) {
+    uint8_t ack;
+    I2C_Start(); ack = I2C_WriteByte((uint8_t)(addr << 1)); I2C_Stop();
+    return ack;
+}
+
+static void LCD_WriteNibbleRaw(uint8_t nib) {      /* init only */
+    uint8_t hi = (uint8_t)(nib << 4);
+    I2C_Start();
+    I2C_WriteByte((uint8_t)(lcd_addr << 1));
+    I2C_WriteByte((uint8_t)(hi | LCD_EN | LCD_BL));
+    I2C_WriteByte((uint8_t)(hi | LCD_BL));
+    I2C_Stop();
+}
+
+static void LCD_Send(uint8_t val, uint8_t rs) {    /* command rs=0, data rs=1 */
+    uint8_t hi = val & 0xF0u, lo = (uint8_t)((val << 4) & 0xF0u), i;
+    uint8_t f  = (uint8_t)(LCD_BL | (rs ? LCD_RS : 0u));
+    uint8_t b[4];
+    b[0] = hi | f | LCD_EN; b[1] = hi | f;
+    b[2] = lo | f | LCD_EN; b[3] = lo | f;
+    I2C_Start();
+    I2C_WriteByte((uint8_t)(lcd_addr << 1));
+    for (i = 0; i < 4; i++) I2C_WriteByte(b[i]);
+    I2C_Stop();
+}
+
+void LCD_Init(void) {
+    uint8_t a, c, r;
+    const char *t = "LCD OK";
+
+    SIM->SCGC5 |= SIM_SCGC5_PORTC_MASK;
+    PORTC->PCR[LCD_SCL_PIN] = PORT_PCR_MUX(1) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
+    PORTC->PCR[LCD_SDA_PIN] = PORT_PCR_MUX(1) | PORT_PCR_PE_MASK | PORT_PCR_PS_MASK;
+    PTC->PCOR = SCL_BIT | SDA_BIT;
+    SCL_HIGH(); SDA_HIGH();
+    delay_ms(50);
+
+    I2C_DLY(); I2C_DLY();
+    if (!(PTC->PDIR & SCL_BIT) || !(PTC->PDIR & SDA_BIT)) { lcd_err = 2; return; }
+
+    if (LCD_Probe(LCD_I2C_ADDR)) { lcd_addr = LCD_I2C_ADDR; lcd_found = 1; }
+    else for (a = 0x20u; a <= 0x3Fu && !lcd_found; a++) {   /* PCF8574 / PCF8574A */
+        if (a > 0x27u && a < 0x38u) continue;
+        if (LCD_Probe(a)) { lcd_addr = a; lcd_found = 1; }
+    }
+    if (!lcd_found) { lcd_err = 1; return; }
+
+    LCD_WriteNibbleRaw(0x3); delay_ms(5);          /* 4-bit wake-up */
+    LCD_WriteNibbleRaw(0x3); delay_ms(1);
+    LCD_WriteNibbleRaw(0x3); delay_ms(1);
+    LCD_WriteNibbleRaw(0x2); delay_ms(1);
+    LCD_Send(0x28, 0);                             /* 2 lines, 5x8 */
+    LCD_Send(0x0C, 0);                             /* display on */
+    LCD_Send(0x06, 0);
+    LCD_Send(0x01, 0); delay_ms(3);
+
+    LCD_Send(0x40, 0);                             /* load custom chars */
+    for (c = 0; c < 5u; c++) for (r = 0; r < 8u; r++) LCD_Send(cg_font[c][r], 1);
+
+    LCD_Send(0x80, 0);                             /* start-up test text */
+    while (*t) LCD_Send((uint8_t)*t++, 1);
+    delay_ms(1500);
+    LCD_Send(0x01, 0); delay_ms(3);
+}
+
+static void LCD_Blank(uint8_t *dst) { memset(dst, ' ', LCD_COLS); }
+
+static void LCD_SetCentered(uint8_t *dst, const char *s) {
+    uint8_t len = 0, i;
+    while (s[len] && len < LCD_COLS) len++;
+    LCD_Blank(dst);
+    for (i = 0; i < len; i++) dst[(LCD_COLS - len) / 2u + i] = (uint8_t)s[i];
+}
+
+static const char *Note_Name(uint16_t f) {
+    switch (f) {
+        case NC4: return "C4";  case ND4: return "D4";  case NE4: return "E4";
+        case NF4: return "F4";  case NFS4: return "F#4"; case NG4: return "G4";
+        case NA4: return "A4";  case NB4: return "B4";  case NC5: return "C5";
+        case ND5: return "D5";  default:  return "--";
+    }
+}
+
+static void LCD_Request(void) { lcd_pos = 0; lcd_pending = 1; }
+
+/* line 2 during melody: [icon] NOTE [pitch bar] n/N */
+static void Note_Line(uint16_t f) {
+    uint8_t i, len = 0;
+    const char *n = Note_Name(f);
+
+    LCD_Blank(lcd_l2);
+    lcd_l2[0] = CH_NOTE;
+    for (i = 0; n[i] && i < 3u; i++) lcd_l2[2 + i] = (uint8_t)n[i];
+    if (f >= 250u) { len = (uint8_t)((f - 250u) / 60u + 1u); if (len > 7u) len = 7u; }
+    for (i = 0; i < len; i++) lcd_l2[6 + i] = 0xFFu;       /* solid block */
+    lcd_l2[13] = (uint8_t)('1' + song_no);
+    lcd_l2[14] = '/';
+    lcd_l2[15] = (uint8_t)('0' + N_SONGS);
+}
+
+/* idle screen: row of faces + mood name */
+static void Face_Draw(void) {
+    static const char * const mood[3] = { "Smile", "Angry", "Happy" };
+    static const uint8_t face_ch[3] = { CH_SMILE, CH_ANGRY, CH_HAPPY };
+    static const uint8_t deco_ch[3] = { CH_HEART, '!', CH_HEART };
+    uint8_t i;
+
+    for (i = 0; i < LCD_COLS; i++) lcd_l1[i] = (i & 1u) ? (uint8_t)' ' : face_ch[face_idx];
+    LCD_Blank(lcd_l2);
+    lcd_l2[3] = lcd_l2[11] = deco_ch[face_idx];
+    for (i = 0; mood[face_idx][i]; i++) lcd_l2[5 + i] = (uint8_t)mood[face_idx][i];
+    LCD_Request();
+}
+
+void LCD_Update(void) {
+    uint8_t idx, p;
+    if (!lcd_found) return;
+
+    if (bz_active) {                               /* melody: lyrics */
+        face_shown = 0;
+        idx = mel_idx;
+        if (!lcd_running || idx != lcd_last_idx || song_no != lcd_last_song) {
+            lcd_running = 1; lcd_last_idx = idx; lcd_last_song = song_no;
+            if (idx >= cur_song->end_idx) {
+                LCD_Blank(lcd_l1);
+            } else {
+                p = 0;
+                while ((uint8_t)(p + 1u) < cur_song->n_phrases && idx >= cur_song->phrase_start[p + 1u]) p++;
+                LCD_SetCentered(lcd_l1, cur_song->lyric[p]);
+            }
+            Note_Line(MEL(idx).f);
+            LCD_Request();
+        }
+    } else {                                       /* idle: faces */
+        if (lcd_running) { lcd_running = 0; lcd_last_idx = lcd_last_song = 0xFF; face_shown = 0; }
+        if (!face_shown) {
+            face_shown = 1; face_last = ms_tick; Face_Draw();
+        } else if ((ms_tick - face_last) >= FACE_MS) {
+            face_last = ms_tick;
+            face_idx = (uint8_t)((face_idx + 1u) % 3u);
+            Face_Draw();
+        }
+    }
+}
+
+void LCD_Task(void) {                              /* one char per call: never stalls the loop */
+    if (!lcd_found || !lcd_pending) return;
+    if (lcd_pos == 0)             LCD_Send(0x80, 0);
+    else if (lcd_pos == LCD_COLS) LCD_Send(0xC0, 0);
+    LCD_Send((lcd_pos < LCD_COLS) ? lcd_l1[lcd_pos] : lcd_l2[lcd_pos - LCD_COLS], 1);
+    if (++lcd_pos >= 2u * LCD_COLS) lcd_pending = 0;
+}
+
+/* ================= Effects ================= */
+/* boot: LEDs sweep D1->D4->D1 twice while two snakes race round the digits */
+static void Boot_Wait(uint32_t ms, uint32_t t_boot) {
+    uint32_t t0 = ms_tick, last = ms_tick - 1u;
+    while ((ms_tick - t0) < ms) {
+        if (ms_tick == last) continue;
+        last = ms_tick;
+        Seg_Scan((uint8_t)~Ring_Mask(disp_digit, (uint8_t)(((ms_tick - t_boot) / 70u) % ANIM_LEN), scan_cnt));
+    }
+}
+
+static void Boot_Animation(void) {
+    uint8_t i, r;
+    uint32_t t0 = ms_tick;
+    for (r = 0; r < 2u; r++) {
+        for (i = 0; i < 4u; i++)       { LED_Set((uint8_t)(1u << i)); Boot_Wait(90u, t0); }
+        for (i = 4u; i-- > 0u; )       { LED_Set((uint8_t)(1u << i)); Boot_Wait(90u, t0); }
+    }
+    LED_Set(0);
+    Display_Blank();
+}
+
+/* LED level meter while melody plays: higher note = more LEDs, dark in gaps/rests */
+void LED_Blink_Update(void) {
+    uint8_t lvl;
+    if (!bz_active) {
+        if (blink_running) { blink_running = 0; blink_level = 0xFF; LED_Set(0); }
+        return;
+    }
+    if (!blink_running) { blink_running = 1; blink_level = 0xFF; }
+    lvl = mel_sounding ? Pitch_Level(MEL(mel_idx).f) : 0u;
+    if (lvl != blink_level) { blink_level = lvl; LED_Set((uint8_t)((1u << lvl) - 1u)); }
+}
+
+/* LEDs sweep while the number display (S3) runs */
+void LED_Display_Update(void) {
+    static uint8_t running = 0, pos = 0;
+    static uint32_t last = 0;
+
+    if (disp_active && !bz_active) {
+        if (!running) { running = 1; pos = 0; last = ms_tick - LED_CHASE_MS; }
+        if ((ms_tick - last) >= LED_CHASE_MS) {
+            last = ms_tick;
+            LED_Set((uint8_t)(1u << seq[pos]));
+            pos = (uint8_t)((pos + 1u) % 8u);
+        }
+    } else if (running) {
+        running = 0;
+        LED_Set(0);
+    }
+}
+
+static void Run_Tasks(void) {
+    Buzzer_Update();
+    LED_Blink_Update();
+    LCD_Update();
+    LCD_Task();
+    Display_Task();
+}
+
+/* S1: step LED (music off) or next song (music on) */
+void LED_Sequence_Update(void) {
+    if (!press_flag) return;
+    press_flag = 0;
+    if (bz_active) {
+        Song_Next();
+    } else {
+        LED_Set((uint8_t)(1u << seq[step]));
+        step = (step + 1u) % 8u;
+    }
+    while (!(PTB->PDIR & (1u << 3))) Run_Tasks();  /* wait for release */
+    delay_ms(30);
+    PORTB->ISFR = (1u << 3);
+    PORTB->PCR[3] |= PORT_PCR_IRQC(0xA);
+}
+
+/* ================= Main ================= */
+int main(void) {
+    WDOG->UNLOCK = 0xC520;                         /* disable watchdog */
+    WDOG->UNLOCK = 0xD928;
+    WDOG->STCTRLH &= ~WDOG_STCTRLH_WDOGEN_MASK;
+
+    SystemCoreClockUpdate();
+    SysTick_Config(SystemCoreClock / 1000u);
+    LED_Init();
+    LED_Set(0);
+    Buzzer_Init();
+    Display_Init();
+    LCD_Init();
+    if (!lcd_found) {                              /* flash LEDs: 3x = no ACK, 6x = line stuck */
+        uint8_t k, n = (lcd_err == 2u) ? 6u : 3u;
+        for (k = 0; k < n; k++) { LED_Set(0xF); delay_ms(200); LED_Set(0); delay_ms(200); }
+    }
+    Boot_Animation();
+    Interrupt_Init();
+
+    while (1) {
+        LED_Sequence_Update();
+        LED_Display_Update();
+        Run_Tasks();
+    }
+}
